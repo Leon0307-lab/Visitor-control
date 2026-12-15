@@ -1,18 +1,24 @@
+// Firebase-Anbindung, Nummernvergabe, Anmeldung, Statuslogik
 import { firebaseConfig } from './config.js';
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js';
 import * as A from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js';
 import * as F from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js';
+import { $, esc, today, now, ls, icon, toast, form } from './ui.js';
+export const LOGO_URL = new URL('../img/logo.jpg', import.meta.url).href;
+export * from './ui.js';
 
 const app = initializeApp(firebaseConfig);
 export const auth = A.getAuth(app), db = F.getFirestore(app);
 export let me = null;
-export const $ = (s, r = document) => r.querySelector(s);
-export const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-export const today = () => new Date().toLocaleDateString('sv-SE');
-export const now = () => new Date().toISOString();
-export const localDay = v => new Date(v).toLocaleDateString('sv-SE');
-export const de = v => !v ? '–' : v.length > 10 ? new Date(v).toLocaleString('de-DE') : v.split('-').reverse().join('.');
 export const mail = no => no.trim().toLowerCase() + '@visitor-control.local';
+export const isAdmin = () => me?.role === 'admin';
+export const canManage = () => ['admin', 'verwaltung', 'staff'].includes(me?.role);
+export const roleName = r => ({ admin: 'Administrator', verwaltung: 'Verwaltung', staff: 'Verwaltung', kontrolle: 'Kontrolldienst' }[r] || r);
+
+export const DEFAULTS = { name: 'VISITOR CONTROL', address: '', contact: '', logo: '', validityDays: 365, expiryWarnDays: 30, idleMinutes: 10,
+  reasons: 'Missbrauch des Ausweises\nMissachtung von Anweisungen\nUnberechtigter Zutritt\nWiederholte Verstöße\nSonstiges', purposes: 'Besprechung\nLieferung / Abholung\nWartung / Service\nBewerbung\nPrivater Besuch\nSonstiges', areas: 'Empfang\nVerwaltung\nWerkstatt\nLager\nGesamtes Gelände' };
+export const lines = t => String(t || '').split('\n').map(x => x.trim()).filter(Boolean);
+export const cfg = S => ({ ...DEFAULTS, ...(S.settings?.find(s => s.id === 'org') || {}) });
 
 export async function nextNo(prefix) {
   const d = today(), isId = prefix === 'ID';
@@ -24,18 +30,20 @@ export async function nextNo(prefix) {
 const meta = () => ({ createdAt: now(), createdBy: me.no });
 export async function audit(action, ref = '', details = '') {
   const no = await nextNo('AE');
-  await F.setDoc(F.doc(db, 'audit', no), { ...meta(), uid: auth.currentUser.uid, action, ref, details });
+  await F.setDoc(F.doc(db, 'audit', no), { ...meta(), uid: auth.currentUser.uid, action, ref, details: String(details).slice(0, 600) });
 }
 export async function create(col, id, data) { const o = { ...data, ...meta() }; await F.setDoc(F.doc(db, col, id), o); await audit('Angelegt: ' + col, id); return { id, ...o }; }
-export async function update(col, id, data, details = '') { await F.updateDoc(F.doc(db, col, id), data); await audit('Geändert: ' + col, id, details || JSON.stringify(data).slice(0, 400)); }
+export async function update(col, id, data, details = '') { await F.updateDoc(F.doc(db, col, id), data); await audit('Geändert: ' + col, id, details || JSON.stringify(data)); }
 export async function fresh(col, id) { const s = await F.getDocFromServer(F.doc(db, col, id)); return s.exists() ? { id, ...s.data() } : null; }
-
+export async function freshWhere(col, field, value) { const s = await F.getDocsFromServer(F.query(F.collection(db, col), F.where(field, '==', value))); return s.docs.map(d => ({ id: d.id, ...d.data() })); }
+export async function loadAll(col) { const s = await F.getDocsFromServer(F.collection(db, col)); return s.docs.map(d => ({ id: d.id, ...d.data() })); }
 export function watch(cols, state, onChange) {
-  return Promise.all(cols.map(c => new Promise((ok, fail) => F.onSnapshot(F.collection(db, c), s => {
-    state[c] = s.docs.map(d => ({ id: d.id, ...d.data() })); ok(); onChange(c);
-  }, fail))));
+  return Promise.all(cols.map(c => new Promise((ok, fail) => F.onSnapshot(F.collection(db, c), s => { state[c] = s.docs.map(d => ({ id: d.id, ...d.data() })); ok(); onChange(c); }, fail))));
 }
-export const activeSusp = (list, pid) => list.filter(s => s.personId === pid && !s.liftedAt && s.from <= today() && (!s.until || s.until >= today()));
+
+/* ---------- Statuslogik ---------- */
+export const activeSusp = (list, pid) => (list || []).filter(s => s.personId === pid && !s.liftedAt && s.from <= today() && (!s.until || s.until >= today()));
+export const latestCard = (S, pid) => S.cards.filter(c => c.personId === pid).sort((a, b) => b.id.localeCompare(a.id))[0];
 export function cardStatus(card, person, susp) {
   if (!card || !person) return ['gray', 'NICHT GEFUNDEN'];
   const a = activeSusp(susp, person.id);
@@ -46,112 +54,83 @@ export function cardStatus(card, person, susp) {
   if (card.from > today()) return ['orange', 'NOCH NICHT GÜLTIG'];
   return ['green', 'GÜLTIG'];
 }
+export function personStats(S, pid) {
+  const v = S.violations.filter(x => x.personId === pid), since = new Date(Date.now() - 365 * 864e5).toISOString();
+  const open = S.payments.filter(p => p.personId === pid && p.status === 'Offen').reduce((s, p) => s + (+(S.violations.find(x => x.id === p.id)?.amount) || 0), 0);
+  return { total: v.length, year: v.filter(x => x.createdAt >= since).length, open, last: [...v].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 3), visit: (S.visits || []).find(x => x.personId === pid && !x.outAt) };
+}
+
+/* ---------- Darstellung ---------- */
+export function initTheme() {
+  const t = ls.get('vc-theme') || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'); document.documentElement.dataset.theme = t;
+}
+export function toggleTheme() { const t = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'; document.documentElement.dataset.theme = t; ls.set('vc-theme', t); }
+initTheme();
+
+/* ---------- Anmeldung ---------- */
+let idleMin = 10, timer;
+export function setIdle(m) { idleMin = Math.max(2, +m || 10); resetIdle(); }
+function resetIdle() { clearTimeout(timer); timer = setTimeout(() => { toast('Automatisch abgemeldet (Inaktivität).'); setTimeout(logout, 800); }, idleMin * 60000); }
+['pointerdown', 'keydown', 'touchstart'].forEach(v => addEventListener(v, () => me && resetIdle(), { passive: true }));
+export const logout = () => A.signOut(auth);
 
 export function login(title, onReady) {
   A.setPersistence(auth, A.browserSessionPersistence);
   const el = $('#app'); let pin = '';
+  const fails = () => { try { return JSON.parse(ls.get('vc-fail') || '{}'); } catch { return {}; } };
   const show = (msg = '') => {
     pin = '';
-    el.innerHTML = `<div class="login"><h1>VISITOR CONTROL</h1><p>${title}</p><input id="no" placeholder="Mitarbeiternummer EMP-DE-XXXX" autocapitalize="characters"><div class="dots" id="dots"></div>
-    <div class="pad">${[1,2,3,4,5,6,7,8,9].map(n => `<button data-k="${n}">${n}</button>`).join('')}<button class="sec" data-k="C">Löschen</button><button data-k="0">0</button><button class="sec" data-k="B">⌫</button></div>
-    <button class="big" id="go">Anmelden</button><p id="msg" class="err">${esc(msg)}</p></div>`;
-    el.querySelectorAll('[data-k]').forEach(b => b.onclick = () => { const k = b.dataset.k; pin = k === 'C' ? '' : k === 'B' ? pin.slice(0, -1) : (pin + k).slice(0, 6); $('#dots').textContent = '•'.repeat(pin.length); });
+    el.innerHTML = `<div class="loginwrap"><div class="loginbox"><img class="loginlogo" src="${LOGO_URL}" alt="Avdija IT &amp; Digitalservice"><h1>VISITOR CONTROL</h1><p class="sub">${esc(title)}</p>
+    <input id="no" placeholder="Mitarbeiternummer (EMP-DE-XXXX)" autocapitalize="characters" autocomplete="username" spellcheck="false" aria-label="Mitarbeiternummer" value="${esc(ls.get('vc-last-no') || '')}">
+    <div class="pindots" id="dots" aria-label="PIN-Eingabe">${'<i></i>'.repeat(6)}</div>
+    <div class="pad">${[1, 2, 3, 4, 5, 6, 7, 8, 9].map(n => `<button type="button" data-k="${n}">${n}</button>`).join('')}<button type="button" class="fn" data-k="C">Löschen</button><button type="button" data-k="0">0</button><button type="button" class="fn" data-k="B">⌫</button></div>
+    <button class="btn block" id="go">Anmelden</button><p class="err" id="msg">${esc(msg)}</p></div></div>`;
+    const dots = () => [...document.querySelectorAll('#dots i')].forEach((d, i) => d.classList.toggle('on', i < pin.length));
+    const key = k => { pin = k === 'C' ? '' : k === 'B' ? pin.slice(0, -1) : (pin + k).slice(0, 6); dots(); };
+    el.querySelectorAll('[data-k]').forEach(b => b.onclick = () => key(b.dataset.k));
+    $('#no').onkeydown = e => { if (e.key === 'Enter') $('#go').click(); };
+    document.onkeydown = e => { if (document.activeElement.id === 'no') return; if (/^\d$/.test(e.key)) key(e.key); else if (e.key === 'Backspace') key('B'); else if (e.key === 'Enter') $('#go')?.click(); };
     $('#go').onclick = async () => {
-      if (pin.length !== 6) return $('#msg').textContent = 'PIN muss 6 Ziffern haben.';
-      try { await A.signInWithEmailAndPassword(auth, mail($('#no').value), pin); }
-      catch (e) { show(e.code === 'auth/too-many-requests' ? 'Zu viele Versuche. Bitte später erneut.' : 'Anmeldung fehlgeschlagen.'); }
+      const f = fails(), left = (f.until || 0) - Date.now();
+      if (left > 0) return $('#msg').textContent = `Zu viele Fehlversuche. Bitte ${Math.ceil(left / 1000)} Sekunden warten.`;
+      if (!$('#no').value.trim()) return $('#msg').textContent = 'Bitte Mitarbeiternummer eingeben.';
+      if (pin.length !== 6) return $('#msg').textContent = 'Die PIN besteht aus 6 Ziffern.';
+      $('#go').disabled = true;
+      try { await A.signInWithEmailAndPassword(auth, mail($('#no').value), pin); ls.set('vc-fail', '{}'); ls.set('vc-last-no', $('#no').value.trim().toUpperCase()); }
+      catch (e) {
+        const n = (f.n || 0) + 1; ls.set('vc-fail', JSON.stringify({ n, until: n >= 5 ? Date.now() + Math.min(300, 30 * (n - 4)) * 1000 : 0 }));
+        show(e.code === 'auth/too-many-requests' ? 'Zu viele Versuche. Bitte später erneut versuchen.' : n >= 5 ? 'Zu viele Fehlversuche. Anmeldung kurz gesperrt.' : 'Anmeldung fehlgeschlagen. Nummer oder PIN prüfen.');
+      }
     };
   };
   A.onAuthStateChanged(auth, async u => {
     if (!u) return me ? location.reload() : show();
     try {
       const e = await fresh('employees', u.uid);
-      if (!e || !e.active) { await A.signOut(auth); return show('Konto nicht freigeschaltet.'); }
-      me = { ...e, uid: u.uid }; await audit('Anmeldung'); idle(); await onReady();
-    } catch (e) { el.textContent = 'Fehler: ' + e.message; }
+      if (!e || !e.active) { await A.signOut(auth); return show('Konto nicht freigeschaltet. Bitte Administrator kontaktieren.'); }
+      me = { ...e, uid: u.uid }; document.onkeydown = null; await audit('Anmeldung', '', navigator.userAgent.slice(0, 80)); resetIdle(); await onReady();
+    } catch (e) { el.innerHTML = `<div class="loginwrap"><div class="loginbox"><h2>Fehler beim Laden</h2><p class="err">${esc(e.message)}</p><button class="btn" onclick="location.reload()">Neu laden</button></div></div>`; }
   });
 }
-let timer;
-function idle() { const r = () => { clearTimeout(timer); timer = setTimeout(logout, 600000); }; ['pointerdown', 'keydown'].forEach(v => addEventListener(v, r)); r(); }
-export const logout = () => A.signOut(auth);
-
 export async function createEmployee(no, name, role, pin) {
   const second = initializeApp(firebaseConfig, 'second' + Date.now()), a = A.getAuth(second);
   await A.setPersistence(a, A.inMemoryPersistence);
   const c = await A.createUserWithEmailAndPassword(a, mail(no), pin); await A.signOut(a);
   await create('employees', c.user.uid, { no, name, role, active: true });
 }
-
-export function sigPad(canvas) {
-  canvas.width = 600; canvas.height = 200; const c = canvas.getContext('2d'); c.lineWidth = 3; c.lineCap = 'round'; let down = false, used = 0;
-  const pos = e => { const r = canvas.getBoundingClientRect(); return [(e.clientX - r.left) * 600 / r.width, (e.clientY - r.top) * 200 / r.height]; };
-  canvas.onpointerdown = e => { down = true; canvas.setPointerCapture(e.pointerId); c.beginPath(); c.moveTo(...pos(e)); };
-  canvas.onpointermove = e => { if (down) { c.lineTo(...pos(e)); c.stroke(); used++; } };
-  canvas.onpointerup = () => down = false;
-  return { data: () => used > 5 ? canvas.toDataURL('image/png') : null, clear: () => { c.clearRect(0, 0, 600, 200); used = 0; } };
-}
-
-// Formular-Dialog. Feld: {n: Name, l: Beschriftung, t: Typ, o: Optionen, v: Vorgabe, req: Pflicht}
-export function form(title, fields, onSave, okText = 'Speichern') {
-  const d = document.createElement('dialog');
-  d.innerHTML = `<h2>${esc(title)}</h2>` + fields.map(f => {
-    const v = esc(f.v ?? ''), a = `name="${f.n}"`;
-    const input = f.t === 'select' ? `<select ${a}>${f.o.map(o => { const [val, txt] = Array.isArray(o) ? o : [o, o]; return `<option value="${esc(val)}" ${val === f.v ? 'selected' : ''}>${esc(txt)}</option>`; }).join('')}</select>`
-      : f.t === 'area' ? `<textarea ${a}>${v}</textarea>` : f.t === 'sig' ? `<canvas class="sig" data-sig="${f.n}"></canvas><button type="button" class="sec" data-clear="${f.n}">Feld leeren</button>`
-      : `<input ${a} type="${f.t || 'text'}" ${f.t === 'file' ? 'accept="image/*"' : `value="${v}"`}>`;
-    return `<div><label>${esc(f.l)}${f.req ? ' *' : ''}</label>${input}</div>`;
-  }).join('') + `<p class="err"></p><button data-ok>${okText}</button><button class="sec" data-x>Abbrechen</button>`;
-  document.body.append(d); d.showModal();
-  const pads = {}; d.querySelectorAll('[data-sig]').forEach(c => pads[c.dataset.sig] = sigPad(c));
-  d.querySelectorAll('[data-clear]').forEach(b => b.onclick = () => pads[b.dataset.clear].clear());
-  d.querySelector('[data-x]').onclick = () => d.close(); d.onclose = () => d.remove();
-  const ok = d.querySelector('[data-ok]');
-  ok.onclick = async () => {
-    ok.disabled = true;
-    try {
-      const v = {};
-      for (const f of fields) {
-        const i = d.querySelector(`[name="${f.n}"]`);
-        v[f.n] = f.t === 'sig' ? pads[f.n].data() : f.t === 'file' ? (i.files[0] ? await shrink(i.files[0]) : null) : i.value.trim();
-        if (f.req && !v[f.n]) throw Error('Bitte ausfüllen: ' + f.l);
-      }
-      await onSave(v); d.close();
-    } catch (e) { d.querySelector('p.err').textContent = e.message; ok.disabled = false; }
-  };
-}
-async function shrink(file) {
-  const img = await createImageBitmap(file), k = Math.min(1, 400 / Math.max(img.width, img.height)), c = document.createElement('canvas');
-  c.width = img.width * k; c.height = img.height * k; c.getContext('2d').drawImage(img, 0, 0, c.width, c.height); return c.toDataURL('image/jpeg', .8);
-}
-// Erneute PIN-Prüfung plus Mitarbeiterunterschrift
-export const confirmFields = () => [{ n: 'staffSig', l: 'Unterschrift Mitarbeiter', t: 'sig', req: 1 }, { n: 'pin', l: 'Deine PIN zur Bestätigung', t: 'password', req: 1 }];
+// Erneute PIN-Prüfung plus Mitarbeiterunterschrift bei wichtigen Handlungen
+export const confirmFields = () => [{ t: 'info', n: 'ci', html: '<b>Bestätigung durch Mitarbeiter</b>' }, { n: 'staffSig', l: 'Unterschrift Mitarbeiter', t: 'sig', req: 1 }, { n: 'pin', l: 'Eigene PIN zur Bestätigung', t: 'password', req: 1, max: 6, ph: '6 Ziffern' }];
 export async function confirmPin(v) {
   try { await A.reauthenticateWithCredential(auth.currentUser, A.EmailAuthProvider.credential(mail(me.no), v.pin)); }
   catch { throw Error('PIN falsch oder Prüfung nicht möglich.'); }
   delete v.pin; return { staffSig: v.staffSig, staffNo: me.no, staffName: me.name, pinVerified: true };
 }
-
-export function addViolation(state, person, card, done) {
-  const cat = state.catalog.filter(c => c.active);
-  if (!cat.length) return alert('Zuerst in der Verwaltung unter „Katalog“ einen Verstoß anlegen.');
-  form('Verstoß: ' + person.first + ' ' + person.last, [
-    { n: 'code', l: 'Verstoß', t: 'select', o: cat.map(c => [c.id, c.id + ' – ' + c.title]) },
-    { n: 'text', l: 'Sachverhalt', t: 'area', req: 1 }, { n: 'place', l: 'Ort' }, { n: 'photo', l: 'Foto (optional)', t: 'file' },
-    { n: 'measure', l: 'Maßnahme', t: 'select', o: ['Mündliche Verwarnung', 'Schriftliche Verwarnung', 'Zahlungsaufforderung', 'Keine Maßnahme'] },
-    { n: 'basis', l: 'Rechtsgrundlage (Pflicht bei Zahlungsaufforderung)' },
-    { n: 'signed', l: 'Unterschrift der Person', t: 'select', o: ['Geleistet', 'Verweigert'] },
-    { n: 'personSig', l: 'Unterschrift Person (nur wenn geleistet)', t: 'sig' },
-    { n: 'refusal', l: 'Bei Verweigerung: Begründung / Zeugen' }, ...confirmFields()
-  ], async v => {
-    if (v.signed === 'Geleistet' && !v.personSig) throw Error('Unterschrift fehlt oder „Verweigert“ wählen.');
-    const entry = cat.find(c => c.id === v.code), pay = v.measure === 'Zahlungsaufforderung';
-    if (pay && (!v.basis || !(+entry.amount > 0))) throw Error('Betrag im Katalog und Rechtsgrundlage erforderlich.');
-    const sign = await confirmPin(v); if (v.signed === 'Verweigert') v.personSig = null;
-    const no = await nextNo('VS');
-    const o = await create('violations', no, { ...v, ...sign, title: entry.title, personId: person.id, cardNo: card?.id || '',
-      warningNo: v.measure.includes('Verwarnung') ? await nextNo('VW') : '', paymentNo: pay ? await nextNo('ZA') : '', amount: pay ? +entry.amount : 0 });
-    if (pay) await create('payments', no, { personId: person.id, status: 'Offen' });
-    done?.(o);
-  }, 'Verbindlich bestätigen');
+export function pinDialog() {
+  form('PIN ändern', [{ n: 'old', l: 'Aktuelle PIN', t: 'password', req: 1, max: 6 }, { n: 'n1', l: 'Neue PIN (6 Ziffern)', t: 'password', req: 1, max: 6 }, { n: 'n2', l: 'Neue PIN wiederholen', t: 'password', req: 1, max: 6 }], async v => {
+    if (!/^\d{6}$/.test(v.n1)) throw Error('Die neue PIN muss aus genau 6 Ziffern bestehen.'); if (v.n1 !== v.n2) throw Error('Die Wiederholung stimmt nicht überein.');
+    if (/^(\d)\1{5}$/.test(v.n1) || '0123456789876543210'.includes(v.n1)) throw Error('Bitte keine einfache Ziffernfolge wählen.');
+    try { await A.reauthenticateWithCredential(auth.currentUser, A.EmailAuthProvider.credential(mail(me.no), v.old)); } catch { throw Error('Aktuelle PIN ist falsch.'); }
+    await A.updatePassword(auth.currentUser, v.n1); await audit('PIN geändert', me.no); toast('PIN wurde geändert.', 'ok');
+  });
 }
 export { F };
