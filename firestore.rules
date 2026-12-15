@@ -28,11 +28,22 @@ service cloud.firestore {
     }
     match /catalog/{id} { allow read: if emp(); allow create, update: if admin(); }
     match /violations/{id} { allow read, create: if emp(); }
-    match /payments/{id} { allow read, create: if emp(); allow update: if mgr() && only(['status','changedBy','changedAt']); }
+    match /payments/{id} { allow read, create: if emp(); allow update: if emp() && only(['status','changedBy','changedAt']); }
     match /objections/{id} { allow read: if emp(); allow create: if mgr(); allow update: if mgr() && only(['status','decision','history']); }
     match /controls/{id} { allow read, create: if emp(); }
     match /visits/{id} { allow read, create: if emp(); allow update: if emp() && resource.data.outAt == null && only(['outAt','outBy']); }
     match /audit/{id} { allow create: if emp() && request.resource.data.uid == request.auth.uid; allow read: if admin(); }
     match /settings/{id} { allow read: if emp(); allow write: if admin(); }
+
+    // ---------- Kasse (unverändert aus der bestehenden Kasse übernommen) ----------
+    function display() { return request.auth != null && exists(/databases/$(db)/documents/displays/$(request.auth.uid)); }
+    match /pos_articles/{id} { allow read: if emp(); allow create: if admin();
+      allow update: if admin() || (emp() && only(['stock'])); }
+    match /pos_sales/{id} { allow read, create: if emp(); allow update: if (admin() && only(['cancelled','cancelledAt','cancelledBy','lager'])) || (emp() && only(['lager'])); }
+    match /pos_vouchers/{id} { allow read, create: if emp(); allow update: if emp() && only(['rest']); }
+    match /pos_receipts/{id} { allow get: if true; allow create: if emp(); allow update: if admin() && only(['cancelled']); }
+    match /pos_display/{id} { allow read: if emp() || display(); allow write: if emp();
+      allow update: if display() && only(['signature','signatureFor']); }
+    match /pos_cash/{id} { allow read, create: if emp(); }
   }
 }
