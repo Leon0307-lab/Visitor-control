@@ -28,7 +28,7 @@ service cloud.firestore {
     }
     match /catalog/{id} { allow read: if emp(); allow create, update: if admin(); }
     match /violations/{id} { allow read, create: if emp(); }
-    match /payments/{id} { allow read, create: if emp(); allow update: if emp() && only(['status','changedBy','changedAt']); }
+    match /payments/{id} { allow read, create: if emp(); allow update: if emp() && only(['status','changedBy','changedAt','paidAt','paidAmount','discountPercent','discountReason','discountBy','saleNo','receiptUrl']); }
     match /objections/{id} { allow read: if emp(); allow create: if mgr(); allow update: if mgr() && only(['status','decision','history']); }
     match /controls/{id} { allow read, create: if emp(); }
     match /visits/{id} { allow read, create: if emp(); allow update: if emp() && resource.data.outAt == null && only(['outAt','outBy']); }
